@@ -134,11 +134,11 @@ Query params:
 - `after={rank}` — cursor; omit (or pass `0`) for the first page, then pass `next_cursor` for subsequent pages
 - `limit={n}` up to `100`, defaults to `20`
 
-The response envelope matches `/api/posts`:
+The response envelope matches `/api/posts`. `posts` is an array of the same `apiPost` objects documented above, in rank order (best first):
 
 ```json
 {
-  "posts": [ /* apiPost objects in rank order, best first */ ],
+  "posts": [],
   "has_more": true,
   "next_cursor": 20
 }
