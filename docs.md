@@ -123,6 +123,34 @@ Examples:
 - direct children of a post:
   - `/api/posts?parent_post_id=4`
 
+## Trending
+
+The trending feed is served separately from `/api/posts` because it is ordered by rank, not time, and uses a rank-based cursor instead of an id-based one:
+
+`GET https://karpathytalk.com/api/trending`
+
+Query params:
+
+- `after={rank}` — cursor; omit (or pass `0`) for the first page, then pass `next_cursor` for subsequent pages
+- `limit={n}` up to `100`, defaults to `20`
+
+The response envelope matches `/api/posts`:
+
+```json
+{
+  "posts": [ /* apiPost objects in rank order, best first */ ],
+  "has_more": true,
+  "next_cursor": 20
+}
+```
+
+Notes:
+
+- Posts are always returned in rank order — the first post on page 1 is rank 1, the first on page 2 (with `after=20`) is rank 21, and so on.
+- `next_cursor` is a **rank**, not a post id. Pass it back as `after`.
+- Only top-level posts are eligible. Self-engagement (the author liking, reposting, or replying to their own post) is excluded from the engagement score.
+- The feed is rebuilt from scratch every few minutes, so the same rank may point to a different post across rebuilds. Treat the rank as a pagination cursor, not a stable identity.
+
 ## RSS
 
 Per-user RSS is available at:

@@ -222,6 +222,50 @@ func (app *App) handleAPIPosts(w http.ResponseWriter, r *http.Request) {
 	app.writeJSON(w, http.StatusOK, resp)
 }
 
+// handleAPITrending serves the trending feed as JSON, reading from the
+// materialized trending_posts table populated by the background rebuilder.
+// Pagination is a dense-rank cursor via `after` — semantically different from
+// `/api/posts`'s id-based `before` cursor, which is why this is a separate
+// endpoint rather than a mode on /api/posts.
+func (app *App) handleAPITrending(w http.ResponseWriter, r *http.Request) {
+	afterRank, ok := parseAfterRank(r)
+	if !ok {
+		app.writeJSONError(w, http.StatusBadRequest, "Invalid after cursor.")
+		return
+	}
+	limit, ok := clampPostsQueryLimit(r.URL.Query().Get("limit"), postsPerPage)
+	if !ok {
+		app.writeJSONError(w, http.StatusBadRequest, "Invalid limit.")
+		return
+	}
+
+	posts, ranks, err := app.GetTrendingPosts(limit+1, afterRank)
+	if err != nil {
+		app.writeJSONError(w, http.StatusInternalServerError, "Failed to load trending.")
+		return
+	}
+	if err := app.HydratePosts(posts, 0); err != nil {
+		app.writeJSONError(w, http.StatusInternalServerError, "Failed to hydrate posts.")
+		return
+	}
+
+	hasMore := len(posts) > limit
+	if hasMore {
+		posts = posts[:limit]
+		ranks = ranks[:limit]
+	}
+
+	resp := apiPostsQueryResponse{
+		Posts:   app.apiPosts(posts),
+		HasMore: hasMore,
+	}
+	if hasMore && len(ranks) > 0 {
+		resp.NextCursor = ranks[len(ranks)-1]
+	}
+
+	app.writeJSON(w, http.StatusOK, resp)
+}
+
 func (app *App) handleAPIUserPostList(w http.ResponseWriter, r *http.Request, replies bool) {
 	profile, err := app.GetUserByUsername(r.PathValue("username"))
 	if err != nil {
@@ -502,6 +546,18 @@ func parseBeforeID(r *http.Request) (int64, bool) {
 		return 0, false
 	}
 	return beforeID, true
+}
+
+func parseAfterRank(r *http.Request) (int64, bool) {
+	value := r.URL.Query().Get("after")
+	if value == "" {
+		return 0, true
+	}
+	rank, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || rank < 0 {
+		return 0, false
+	}
+	return rank, true
 }
 
 func parseBoolQueryValue(value string) (bool, bool) {
