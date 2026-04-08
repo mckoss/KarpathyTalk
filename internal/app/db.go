@@ -73,6 +73,21 @@ func (app *App) GetUserByGitHubID(githubID int64) (*User, error) {
 	return u, nil
 }
 
+// IsBanned reports whether the given GitHub user ID is in the banlist.
+// Called from the OAuth callback before UpsertUser so a banned user never
+// gets a row in users or a session cookie.
+func (app *App) IsBanned(githubID int64) (bool, error) {
+	var one int
+	err := app.DB.QueryRow(`SELECT 1 FROM banned_users WHERE github_id = ?`, githubID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (app *App) GetUserByUsername(username string) (*User, error) {
 	u := &User{}
 	err := app.DB.QueryRow(`

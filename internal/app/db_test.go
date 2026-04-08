@@ -334,6 +334,74 @@ func TestGetRepliesCapsDepth(t *testing.T) {
 	}
 }
 
+func TestIsBanned(t *testing.T) {
+	app := newTestApp(t)
+
+	// Unknown github_id: not banned.
+	banned, err := app.IsBanned(12345)
+	if err != nil {
+		t.Fatalf("IsBanned(unknown): %v", err)
+	}
+	if banned {
+		t.Fatal("IsBanned(unknown) = true, want false")
+	}
+
+	// Insert a banlist row and verify IsBanned flips.
+	if _, err := app.DB.Exec(
+		`INSERT INTO banned_users (github_id, username_at_ban, reason) VALUES (?, ?, ?)`,
+		12345, "baduser", "test ban",
+	); err != nil {
+		t.Fatalf("INSERT banned_users: %v", err)
+	}
+	banned, err = app.IsBanned(12345)
+	if err != nil {
+		t.Fatalf("IsBanned(banned): %v", err)
+	}
+	if !banned {
+		t.Fatal("IsBanned(banned) = false, want true")
+	}
+
+	// A different github_id should still be fine.
+	banned, err = app.IsBanned(99999)
+	if err != nil {
+		t.Fatalf("IsBanned(other): %v", err)
+	}
+	if banned {
+		t.Fatal("IsBanned(other) = true, want false")
+	}
+}
+
+func TestBanlistSurvivesUserDelete(t *testing.T) {
+	// Sanity: deleting a user does NOT remove the banlist entry. This is the
+	// whole point of keying the banlist by github_id — a re-signup attempt
+	// must still be rejected even though the `users` row is gone.
+	app := newTestApp(t)
+
+	user, err := app.UpsertUser(777, "mischief", "Mischief", "https://example.com/m.png")
+	if err != nil {
+		t.Fatalf("UpsertUser: %v", err)
+	}
+
+	if _, err := app.DB.Exec(
+		`INSERT INTO banned_users (github_id, username_at_ban, reason) VALUES (?, ?, ?)`,
+		user.GitHubID, user.Username, "spam",
+	); err != nil {
+		t.Fatalf("INSERT banned_users: %v", err)
+	}
+
+	if _, err := app.DB.Exec(`DELETE FROM users WHERE id = ?`, user.ID); err != nil {
+		t.Fatalf("DELETE user: %v", err)
+	}
+
+	banned, err := app.IsBanned(777)
+	if err != nil {
+		t.Fatalf("IsBanned post-delete: %v", err)
+	}
+	if !banned {
+		t.Fatal("ban was lost after user row was deleted")
+	}
+}
+
 func TestLoadTemplates(t *testing.T) {
 	LoadTemplates()
 }

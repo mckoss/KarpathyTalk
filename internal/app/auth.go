@@ -85,6 +85,18 @@ func (app *App) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Banlist check: keyed by github_id so renaming on GitHub doesn't evade.
+	// A hit here means we never touch `users` or create a session.
+	banned, err := app.IsBanned(ghUser.ID)
+	if err != nil {
+		app.renderStatus(w, r, http.StatusInternalServerError, "Authentication Error", "Failed to check account status.")
+		return
+	}
+	if banned {
+		app.renderStatus(w, r, http.StatusForbidden, "Account Suspended", "This GitHub account has been suspended from karpathytalk.")
+		return
+	}
+
 	// Upsert user in our DB
 	user, err := app.UpsertUser(ghUser.ID, ghUser.Login, ghUser.Name, ghUser.AvatarURL)
 	if err != nil {
