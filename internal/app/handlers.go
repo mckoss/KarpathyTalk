@@ -462,6 +462,11 @@ func (app *App) handleCreatePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// If this is a reply, update the parent's timescore (event-driven trending).
+	if parentPostID != nil {
+		go app.UpdateTimescoreOnReply(*parentPostID)
+	}
+
 	if parentPostID != nil {
 		http.Redirect(w, r, fmt.Sprintf("/posts/%d", *parentPostID), http.StatusFound)
 		return
@@ -599,6 +604,9 @@ func (app *App) handleToggleLike(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Update timescore for the liked post (event-driven trending).
+	go app.UpdateTimescoreOnLike(id)
+
 	// Re-fetch the post to get updated count
 	post, err := app.GetPost(id)
 	if err != nil {
@@ -648,6 +656,9 @@ func (app *App) handleToggleRepost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed", http.StatusInternalServerError)
 		return
 	}
+
+	// Update timescore for the reposted post (event-driven trending).
+	go app.UpdateTimescoreOnRepost(id)
 
 	post, err = app.GetPost(id)
 	if err != nil {
@@ -782,6 +793,10 @@ func (app *App) handleCreateReply(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to create reply", http.StatusInternalServerError)
 		return
 	}
+
+	// Update the parent post's timescore (event-driven trending).
+	go app.UpdateTimescoreOnReply(postID)
+
 	http.Redirect(w, r, redirectURL, http.StatusFound)
 }
 

@@ -223,10 +223,8 @@ func (app *App) handleAPIPosts(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAPITrending serves the trending feed as JSON, reading from the
-// materialized trending_posts table populated by the background rebuilder.
-// Pagination is a dense-rank cursor via `after` — semantically different from
-// `/api/posts`'s id-based `before` cursor, which is why this is a separate
-// endpoint rather than a mode on /api/posts.
+// timescore column on posts (event-driven TimeScore algorithm).
+// Pagination uses an offset-based cursor via `after`.
 func (app *App) handleAPITrending(w http.ResponseWriter, r *http.Request) {
 	afterRank, ok := parseAfterRank(r)
 	if !ok {
