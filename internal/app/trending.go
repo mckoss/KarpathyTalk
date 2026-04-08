@@ -53,57 +53,129 @@ func (app *App) startTrendingRebuilder() {
 //
 //	score = engagement / (age_hours + 2)^trendingDecayExponent
 //
-// where engagement = like_count + repost_count + comment_count. Posts with
-// zero engagement are excluded entirely. The top trendingTopN scored posts
-// are written to trending_posts in rank order (1 = highest score).
+// where engagement counts non-self likes, reposts, and replies. Self-engagement
+// (the author liking / reposting / replying to their own post) is excluded so
+// authors can't game the trending feed by bumping their own posts. We compute
+// engagement fresh from the likes / reposts / posts tables rather than using
+// the denormalized counters on posts, because those counters intentionally
+// track total interactions for display and include self-engagement.
 //
-// The whole rebuild is wrapped in a single transaction so readers always see
-// either the previous state or the new state, never a half-rebuilt table.
+// Posts with zero real engagement are skipped entirely. The top trendingTopN
+// scored posts are written to trending_posts in rank order (1 = highest
+// score). The whole rebuild is wrapped in a single transaction so readers
+// always see either the previous state or the new state, never a half-rebuilt
+// table.
 func (app *App) RebuildTrending() error {
 	cutoff := time.Now().UTC().Add(-trendingWindowDays * 24 * time.Hour)
 
+	// Candidates: every top-level post in the rolling window. We load
+	// author_id for self-engagement filtering and created_at for scoring.
+	type candidate struct {
+		id        int64
+		authorID  int64
+		createdAt time.Time
+	}
+	var candidates []candidate
 	rows, err := app.DB.Query(`
-		SELECT id, created_at, like_count + repost_count + comment_count AS engagement
+		SELECT id, author_id, created_at
 		FROM posts
-		WHERE parent_post_id IS NULL
-		  AND created_at > ?
-		  AND (like_count + repost_count + comment_count) > 0
+		WHERE parent_post_id IS NULL AND created_at > ?
 	`, cutoff)
 	if err != nil {
 		return fmt.Errorf("trending: query candidates: %w", err)
 	}
-
-	type scored struct {
-		id    int64
-		score float64
-	}
-	var candidates []scored
-	now := time.Now().UTC()
 	for rows.Next() {
-		var id int64
-		var createdAt time.Time
-		var engagement int64
-		if err := rows.Scan(&id, &createdAt, &engagement); err != nil {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.authorID, &c.createdAt); err != nil {
 			rows.Close()
 			return fmt.Errorf("trending: scan candidate: %w", err)
 		}
-		ageHours := now.Sub(createdAt).Hours()
-		if ageHours < 0 {
-			ageHours = 0
-		}
-		score := float64(engagement) / math.Pow(ageHours+2, trendingDecayExponent)
-		candidates = append(candidates, scored{id: id, score: score})
+		candidates = append(candidates, c)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("trending: iterate candidates: %w", err)
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].score > candidates[j].score
+	// Accumulate non-self engagement per post via three GROUP BY queries.
+	// Each joins back to posts so we can (a) restrict to top-level posts in
+	// the window and (b) filter out rows where the actor is the post's author.
+	engagement := make(map[int64]int64, len(candidates))
+	accumulate := func(query string) error {
+		rows, err := app.DB.Query(query, cutoff)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var postID, count int64
+			if err := rows.Scan(&postID, &count); err != nil {
+				return err
+			}
+			engagement[postID] += count
+		}
+		return rows.Err()
+	}
+
+	if err := accumulate(`
+		SELECT c.parent_post_id, COUNT(*)
+		FROM posts c
+		JOIN posts p ON p.id = c.parent_post_id
+		WHERE p.parent_post_id IS NULL
+		  AND p.created_at > ?
+		  AND c.author_id != p.author_id
+		GROUP BY c.parent_post_id
+	`); err != nil {
+		return fmt.Errorf("trending: replies: %w", err)
+	}
+	if err := accumulate(`
+		SELECT l.post_id, COUNT(*)
+		FROM likes l
+		JOIN posts p ON p.id = l.post_id
+		WHERE p.parent_post_id IS NULL
+		  AND p.created_at > ?
+		  AND l.user_id != p.author_id
+		GROUP BY l.post_id
+	`); err != nil {
+		return fmt.Errorf("trending: likes: %w", err)
+	}
+	if err := accumulate(`
+		SELECT r.post_id, COUNT(*)
+		FROM reposts r
+		JOIN posts p ON p.id = r.post_id
+		WHERE p.parent_post_id IS NULL
+		  AND p.created_at > ?
+		  AND r.user_id != p.author_id
+		GROUP BY r.post_id
+	`); err != nil {
+		return fmt.Errorf("trending: reposts: %w", err)
+	}
+
+	// Score each candidate using its real (non-self) engagement.
+	type scored struct {
+		id    int64
+		score float64
+	}
+	var ranked []scored
+	now := time.Now().UTC()
+	for _, c := range candidates {
+		eng := engagement[c.id]
+		if eng == 0 {
+			continue
+		}
+		ageHours := now.Sub(c.createdAt).Hours()
+		if ageHours < 0 {
+			ageHours = 0
+		}
+		score := float64(eng) / math.Pow(ageHours+2, trendingDecayExponent)
+		ranked = append(ranked, scored{id: c.id, score: score})
+	}
+
+	sort.Slice(ranked, func(i, j int) bool {
+		return ranked[i].score > ranked[j].score
 	})
-	if len(candidates) > trendingTopN {
-		candidates = candidates[:trendingTopN]
+	if len(ranked) > trendingTopN {
+		ranked = ranked[:trendingTopN]
 	}
 
 	tx, err := app.DB.Begin()
@@ -120,7 +192,7 @@ func (app *App) RebuildTrending() error {
 		return fmt.Errorf("trending: prepare insert: %w", err)
 	}
 	defer stmt.Close()
-	for i, c := range candidates {
+	for i, c := range ranked {
 		if _, err := stmt.Exec(i+1, c.id, c.score); err != nil {
 			return fmt.Errorf("trending: insert rank %d: %w", i+1, err)
 		}

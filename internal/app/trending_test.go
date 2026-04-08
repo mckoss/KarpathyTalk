@@ -5,15 +5,21 @@ import (
 	"time"
 )
 
-// trendingTestSetup creates an author and n posts via CreatePost.
-// Returns the post IDs in creation order.
-func trendingTestSetup(t *testing.T, app *App, n int) []int64 {
+// trendingTestSetup creates an "author" user plus a second "other" user and
+// n top-level posts authored by author. Tests use author/other to construct
+// realistic cross-user engagement (likes, reposts, replies from other) and
+// self-engagement scenarios (the author engaging with their own posts).
+func trendingTestSetup(t *testing.T, app *App, n int) (author, other *User, ids []int64) {
 	t.Helper()
 	author, err := app.UpsertUser(1, "author", "Author", "https://example.com/a.png")
 	if err != nil {
-		t.Fatalf("UpsertUser: %v", err)
+		t.Fatalf("UpsertUser author: %v", err)
 	}
-	ids := make([]int64, n)
+	other, err = app.UpsertUser(2, "other", "Other", "https://example.com/o.png")
+	if err != nil {
+		t.Fatalf("UpsertUser other: %v", err)
+	}
+	ids = make([]int64, n)
 	for i := 0; i < n; i++ {
 		id, err := app.CreatePost(author.ID, "p", "<p>p</p>", nil, nil, nil, nil)
 		if err != nil {
@@ -21,16 +27,19 @@ func trendingTestSetup(t *testing.T, app *App, n int) []int64 {
 		}
 		ids[i] = id
 	}
-	return ids
+	return author, other, ids
 }
 
-func setEngagement(t *testing.T, app *App, postID int64, likes, reposts, comments int) {
+// addReplies creates n replies to parentID authored by replier. Uses the real
+// CreatePost path so parent.comment_count is bumped and a child posts row is
+// created, which is what RebuildTrending actually counts.
+func addReplies(t *testing.T, app *App, replier *User, parentID int64, n int) {
 	t.Helper()
-	if _, err := app.DB.Exec(
-		`UPDATE posts SET like_count = ?, repost_count = ?, comment_count = ? WHERE id = ?`,
-		likes, reposts, comments, postID,
-	); err != nil {
-		t.Fatalf("setEngagement(%d): %v", postID, err)
+	parent := parentID
+	for i := 0; i < n; i++ {
+		if _, err := app.CreatePost(replier.ID, "r", "<p>r</p>", &parent, nil, nil, nil); err != nil {
+			t.Fatalf("CreatePost reply: %v", err)
+		}
 	}
 }
 
@@ -46,10 +55,10 @@ func setCreatedAt(t *testing.T, app *App, postID int64, when time.Time) {
 
 func TestRebuildTrendingExcludesZeroEngagement(t *testing.T) {
 	app := newTestApp(t)
-	ids := trendingTestSetup(t, app, 3)
+	_, other, ids := trendingTestSetup(t, app, 3)
 
-	// Only the middle post has engagement; the other two should be excluded.
-	setEngagement(t, app, ids[1], 5, 0, 0)
+	// Only the middle post has real engagement; the other two should be excluded.
+	addReplies(t, app, other, ids[1], 1)
 
 	if err := app.RebuildTrending(); err != nil {
 		t.Fatalf("RebuildTrending: %v", err)
@@ -68,16 +77,16 @@ func TestRebuildTrendingExcludesZeroEngagement(t *testing.T) {
 
 func TestRebuildTrendingOrdersByEngagementWhenAgesEqual(t *testing.T) {
 	app := newTestApp(t)
-	ids := trendingTestSetup(t, app, 3)
+	_, other, ids := trendingTestSetup(t, app, 3)
 
 	// Identical age means age cancels out and the score reduces to engagement.
 	pinned := time.Now().UTC().Add(-1 * time.Hour)
 	for _, id := range ids {
 		setCreatedAt(t, app, id, pinned)
 	}
-	setEngagement(t, app, ids[0], 1, 0, 0)
-	setEngagement(t, app, ids[1], 10, 0, 0)
-	setEngagement(t, app, ids[2], 5, 0, 0)
+	addReplies(t, app, other, ids[0], 1)
+	addReplies(t, app, other, ids[1], 10)
+	addReplies(t, app, other, ids[2], 5)
 
 	if err := app.RebuildTrending(); err != nil {
 		t.Fatalf("RebuildTrending: %v", err)
@@ -99,14 +108,14 @@ func TestRebuildTrendingOrdersByEngagementWhenAgesEqual(t *testing.T) {
 
 func TestRebuildTrendingAgeDecayBeatsRawEngagement(t *testing.T) {
 	app := newTestApp(t)
-	ids := trendingTestSetup(t, app, 2)
+	_, other, ids := trendingTestSetup(t, app, 2)
 
 	// Old high-engagement post:  10 / (102)^1.8 ≈ 0.0024
 	// Fresh low-engagement post:  2 / (2)^1.8   ≈ 0.5743
+	addReplies(t, app, other, ids[0], 10)
 	setCreatedAt(t, app, ids[0], time.Now().UTC().Add(-100*time.Hour))
-	setEngagement(t, app, ids[0], 10, 0, 0)
+	addReplies(t, app, other, ids[1], 2)
 	setCreatedAt(t, app, ids[1], time.Now().UTC().Add(-1*time.Minute))
-	setEngagement(t, app, ids[1], 2, 0, 0)
 
 	if err := app.RebuildTrending(); err != nil {
 		t.Fatalf("RebuildTrending: %v", err)
@@ -125,14 +134,14 @@ func TestRebuildTrendingAgeDecayBeatsRawEngagement(t *testing.T) {
 
 func TestRebuildTrendingExcludesPostsOutsideWindow(t *testing.T) {
 	app := newTestApp(t)
-	ids := trendingTestSetup(t, app, 2)
+	_, other, ids := trendingTestSetup(t, app, 2)
 
-	// One post just inside the 7-day window, one outside, with the OUTSIDE
-	// post having way more engagement — it should still be excluded.
+	// Fresh post (inside window) with modest engagement, old post (outside
+	// window) with much more engagement. The old post must still be excluded.
+	addReplies(t, app, other, ids[0], 2)
 	setCreatedAt(t, app, ids[0], time.Now().UTC().Add(-6*24*time.Hour))
-	setEngagement(t, app, ids[0], 5, 0, 0)
+	addReplies(t, app, other, ids[1], 10)
 	setCreatedAt(t, app, ids[1], time.Now().UTC().Add(-8*24*time.Hour))
-	setEngagement(t, app, ids[1], 1000, 0, 0)
 
 	if err := app.RebuildTrending(); err != nil {
 		t.Fatalf("RebuildTrending: %v", err)
@@ -151,20 +160,23 @@ func TestRebuildTrendingExcludesPostsOutsideWindow(t *testing.T) {
 
 func TestRebuildTrendingExcludesReplies(t *testing.T) {
 	app := newTestApp(t)
-	ids := trendingTestSetup(t, app, 1)
-
-	// Manually create a reply with engagement and verify it does not appear
-	// in trending — only top-level posts should.
+	author, other, ids := trendingTestSetup(t, app, 1)
 	parent := ids[0]
-	res, err := app.DB.Exec(
-		`INSERT INTO posts (author_id, content, content_html, parent_post_id, like_count, revision_count) VALUES (1, 'r', '<p>r</p>', ?, 100, 1)`,
-		parent,
-	)
+
+	// Parent gets one real reply from other so it's eligible for trending.
+	addReplies(t, app, other, parent, 1)
+
+	// Create a second reply-to-parent, then have author like the reply. The
+	// reply now has cross-user engagement but it must never appear in the
+	// trending feed because only top-level posts are eligible.
+	parentPtr := parent
+	replyID, err := app.CreatePost(other.ID, "r", "<p>r</p>", &parentPtr, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("insert reply: %v", err)
+		t.Fatalf("CreatePost reply: %v", err)
 	}
-	replyID, _ := res.LastInsertId()
-	setEngagement(t, app, parent, 1, 0, 0)
+	if _, err := app.ToggleLike(author.ID, replyID); err != nil {
+		t.Fatalf("ToggleLike reply: %v", err)
+	}
 
 	if err := app.RebuildTrending(); err != nil {
 		t.Fatalf("RebuildTrending: %v", err)
@@ -183,20 +195,63 @@ func TestRebuildTrendingExcludesReplies(t *testing.T) {
 	}
 }
 
+// TestRebuildTrendingSelfEngagementExcluded is the regression test for users
+// gaming the feed by replying to / liking / reposting their own posts.
+func TestRebuildTrendingSelfEngagementExcluded(t *testing.T) {
+	app := newTestApp(t)
+	author, other, ids := trendingTestSetup(t, app, 2)
+
+	// Pin both posts to the same age so scoring is engagement-only.
+	pinned := time.Now().UTC().Add(-1 * time.Hour)
+	setCreatedAt(t, app, ids[0], pinned)
+	setCreatedAt(t, app, ids[1], pinned)
+
+	// ids[0]: 5 replies from another user — real engagement = 5.
+	addReplies(t, app, other, ids[0], 5)
+
+	// ids[1]: the author self-replies 5 times and also self-likes and
+	// self-reposts. None of this should count.
+	addReplies(t, app, author, ids[1], 5)
+	if _, err := app.ToggleLike(author.ID, ids[1]); err != nil {
+		t.Fatalf("ToggleLike self: %v", err)
+	}
+	selfPost, err := app.GetPost(ids[1])
+	if err != nil {
+		t.Fatalf("GetPost: %v", err)
+	}
+	if _, err := app.ToggleRepost(author.ID, ids[1], selfPost.CurrentRevisionID); err != nil {
+		t.Fatalf("ToggleRepost self: %v", err)
+	}
+
+	if err := app.RebuildTrending(); err != nil {
+		t.Fatalf("RebuildTrending: %v", err)
+	}
+	posts, _, err := app.GetTrendingPosts(50, 0)
+	if err != nil {
+		t.Fatalf("GetTrendingPosts: %v", err)
+	}
+	if len(posts) != 1 {
+		t.Fatalf("len(posts) = %d, want 1 (got=%v)", len(posts), postIDs(posts))
+	}
+	if posts[0].ID != ids[0] {
+		t.Fatalf("posts[0].ID = %d, want %d (self-engaged post should be excluded)", posts[0].ID, ids[0])
+	}
+}
+
 func TestGetTrendingPostsCursorPagination(t *testing.T) {
 	app := newTestApp(t)
-	ids := trendingTestSetup(t, app, 5)
+	_, other, ids := trendingTestSetup(t, app, 5)
 
 	// Pin all posts to the same age so order is engagement-only.
 	pinned := time.Now().UTC().Add(-1 * time.Hour)
 	for _, id := range ids {
 		setCreatedAt(t, app, id, pinned)
 	}
-	setEngagement(t, app, ids[0], 100, 0, 0)
-	setEngagement(t, app, ids[1], 80, 0, 0)
-	setEngagement(t, app, ids[2], 60, 0, 0)
-	setEngagement(t, app, ids[3], 40, 0, 0)
-	setEngagement(t, app, ids[4], 20, 0, 0)
+	addReplies(t, app, other, ids[0], 5)
+	addReplies(t, app, other, ids[1], 4)
+	addReplies(t, app, other, ids[2], 3)
+	addReplies(t, app, other, ids[3], 2)
+	addReplies(t, app, other, ids[4], 1)
 
 	if err := app.RebuildTrending(); err != nil {
 		t.Fatalf("RebuildTrending: %v", err)
@@ -230,9 +285,9 @@ func TestGetTrendingPostsCursorPagination(t *testing.T) {
 
 func TestRebuildTrendingIsIdempotent(t *testing.T) {
 	app := newTestApp(t)
-	ids := trendingTestSetup(t, app, 2)
-	setEngagement(t, app, ids[0], 5, 0, 0)
-	setEngagement(t, app, ids[1], 3, 0, 0)
+	_, other, ids := trendingTestSetup(t, app, 2)
+	addReplies(t, app, other, ids[0], 5)
+	addReplies(t, app, other, ids[1], 3)
 
 	for i := 0; i < 3; i++ {
 		if err := app.RebuildTrending(); err != nil {
