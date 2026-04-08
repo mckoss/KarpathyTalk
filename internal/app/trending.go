@@ -5,223 +5,244 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"sort"
 	"time"
 )
 
-// Trending feed configuration. The feed is computed by a background goroutine
-// every trendingRebuildInterval and stored in the trending_posts table. Reads
-// against the trending tab are then plain SQL against that materialized view.
+// TimeScore ranking algorithm.
+//
+// Instead of periodically recomputing all scores (O(n) every few minutes),
+// TimeScore stores a single float64 per post that is updated O(1) at the
+// moment engagement changes. The value is directly comparable across all
+// posts without recomputation.
+//
+// The key insight: use exponential decay and work in log-space.
+//
+//	raw_score(t) = engagement * e^(-λ * age(t))
+//
+// Taking the log:
+//
+//	timescore = log(engagement) + λ * created_hours_since_epoch
+//	          = log(engagement) + λ * created_hours
+//	          ─────────────────   ─────────────────
+//	          changes on events   fixed at creation
+//
+// Since λ * created_hours is constant for a given post, and log(engagement)
+// only changes when someone likes/reposts/replies, the stored timescore
+// only needs updating on engagement events — not on every tick of the clock.
+//
+// Comparing two timescores is equivalent to comparing their raw scores at
+// any point in time, because the time-dependent term (−λ * now) cancels out:
+//
+//	timescore_A > timescore_B
+//	⟺ log(eng_A) + λ*created_A > log(eng_B) + λ*created_B
+//	⟺ log(eng_A) - λ*(now - created_A) > log(eng_B) - λ*(now - created_B)
+//	⟺ raw_score_A(now) > raw_score_B(now)
+//
+// This means the ORDER BY on timescore is always correct without any
+// periodic refresh. Working in log-space also avoids floating-point
+// underflow that would occur with raw exponential decay on old posts.
+//
+// The decay constant λ is chosen so that the half-life is approximately
+// 6 hours, roughly matching the behavior of the original HN-style formula
+// with exponent 1.8.
+
 const (
-	// Only posts created within this many days are eligible for trending.
-	// The gravity formula already buries older posts; this is just pruning.
-	trendingWindowDays = 7
+	// Half-life of the exponential decay in hours. A post's effective score
+	// halves every this many hours if no new engagement arrives.
+	timescoreHalfLifeHours = 6.0
 
-	// Maximum number of posts kept in the trending_posts table.
-	trendingTopN = 200
+	// Derived decay constant: λ = ln(2) / half_life.
+	timescoreLambda = 0.693147180559945 / timescoreHalfLifeHours
 
-	// Decay exponent in the score denominator. 1.8 matches Hacker News.
-	trendingDecayExponent = 1.8
+	// Epoch for converting wall-clock time to "created_hours". Using a fixed
+	// epoch keeps the numbers in a reasonable range. Any date before the
+	// first possible post works.
+	// 2026-01-01T00:00:00Z
+	timescoreEpochUnix int64 = 1767225600
 
-	// How often the background goroutine rebuilds the trending table.
-	trendingRebuildInterval = 3 * time.Minute
+	// Minimum engagement before a post appears in trending. Matches the
+	// original algorithm's behavior of excluding zero-engagement posts.
+	timescoreMinEngagement = 1
+
+	// How often to run the light maintenance pass that catches any posts
+	// whose timescore was missed. This is NOT the scoring hot path.
+	timescoreMaintenanceInterval = 10 * time.Minute
 )
 
-// startTrendingRebuilder runs an initial trending rebuild synchronously and
-// then spawns a goroutine that rebuilds on a fixed interval. Errors are
-// logged and otherwise ignored — a failed rebuild leaves the previous
-// trending table in place. The goroutine has no shutdown story; it dies
-// with the process, which matches the rest of this binary's lifecycle.
-func (app *App) startTrendingRebuilder() {
-	if err := app.RebuildTrending(); err != nil {
-		log.Printf("trending: initial rebuild failed: %v", err)
-	}
-	go func() {
-		ticker := time.NewTicker(trendingRebuildInterval)
-		defer ticker.Stop()
-		for range ticker.C {
-			if err := app.RebuildTrending(); err != nil {
-				log.Printf("trending: rebuild failed: %v", err)
-			}
-		}
-	}()
+// timescoreEpochHours converts a time.Time to hours since the timescore epoch.
+func timescoreEpochHours(t time.Time) float64 {
+	return t.Sub(time.Unix(timescoreEpochUnix, 0)).Hours()
 }
 
-// RebuildTrending recomputes the trending_posts table from posts in the last
-// trendingWindowDays days. Posts are scored using a Hacker News-style gravity
-// formula:
+// computeTimescore calculates the timescore for a post given its creation
+// time and its current non-self engagement count.
 //
-//	score = engagement / (age_hours + 2)^trendingDecayExponent
+//	timescore = log(engagement) + λ * created_hours_since_epoch
 //
-// where engagement counts non-self likes, reposts, and replies. Self-engagement
-// (the author liking / reposting / replying to their own post) is excluded so
-// authors can't game the trending feed by bumping their own posts. We compute
-// engagement fresh from the likes / reposts / posts tables rather than using
-// the denormalized counters on posts, because those counters intentionally
-// track total interactions for display and include self-engagement.
-//
-// Posts with zero real engagement are skipped entirely. The top trendingTopN
-// scored posts are written to trending_posts in rank order (1 = highest
-// score). The whole rebuild is wrapped in a single transaction so readers
-// always see either the previous state or the new state, never a half-rebuilt
-// table.
-func (app *App) RebuildTrending() error {
-	cutoff := time.Now().UTC().Add(-trendingWindowDays * 24 * time.Hour)
-
-	// Candidates: every top-level post in the rolling window. We load
-	// author_id for self-engagement filtering and created_at for scoring.
-	type candidate struct {
-		id        int64
-		authorID  int64
-		createdAt time.Time
+// Returns (score, true) for positive engagement, or (0, false) for zero.
+func computeTimescore(createdAt time.Time, engagement int64) (float64, bool) {
+	if engagement < int64(timescoreMinEngagement) {
+		return 0, false
 	}
-	var candidates []candidate
-	rows, err := app.DB.Query(`
-		SELECT id, author_id, created_at
-		FROM posts
-		WHERE parent_post_id IS NULL AND created_at > ?
-	`, cutoff)
+	createdHours := timescoreEpochHours(createdAt)
+	score := math.Log(float64(engagement)) + timescoreLambda*createdHours
+	return score, true
+}
+
+// --- Schema migration ---
+
+// EnsureTimescoreColumn adds the timescore column to the posts table if it
+// doesn't already exist, and creates the index for trending queries. Safe
+// to call on every startup.
+func (app *App) EnsureTimescoreColumn() error {
+	var count int
+	err := app.DB.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('posts') WHERE name = 'timescore'
+	`).Scan(&count)
 	if err != nil {
-		return fmt.Errorf("trending: query candidates: %w", err)
+		return fmt.Errorf("timescore: check column: %w", err)
 	}
-	for rows.Next() {
-		var c candidate
-		if err := rows.Scan(&c.id, &c.authorID, &c.createdAt); err != nil {
-			rows.Close()
-			return fmt.Errorf("trending: scan candidate: %w", err)
+	if count == 0 {
+		if _, err := app.DB.Exec(`ALTER TABLE posts ADD COLUMN timescore REAL`); err != nil {
+			return fmt.Errorf("timescore: add column: %w", err)
 		}
-		candidates = append(candidates, c)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("trending: iterate candidates: %w", err)
+		log.Println("timescore: added timescore column to posts table")
 	}
 
-	// Accumulate non-self engagement per post via three GROUP BY queries.
-	// Each joins back to posts so we can (a) restrict to top-level posts in
-	// the window and (b) filter out rows where the actor is the post's author.
-	engagement := make(map[int64]int64, len(candidates))
-	accumulate := func(query string) error {
-		rows, err := app.DB.Query(query, cutoff)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var postID, count int64
-			if err := rows.Scan(&postID, &count); err != nil {
-				return err
-			}
-			engagement[postID] += count
-		}
-		return rows.Err()
-	}
-
-	if err := accumulate(`
-		SELECT c.parent_post_id, COUNT(*)
-		FROM posts c
-		JOIN posts p ON p.id = c.parent_post_id
-		WHERE p.parent_post_id IS NULL
-		  AND p.created_at > ?
-		  AND c.author_id != p.author_id
-		GROUP BY c.parent_post_id
+	// Partial index: only top-level posts with a score are candidates.
+	if _, err := app.DB.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_posts_timescore
+		ON posts(timescore DESC)
+		WHERE timescore IS NOT NULL AND parent_post_id IS NULL
 	`); err != nil {
-		return fmt.Errorf("trending: replies: %w", err)
-	}
-	if err := accumulate(`
-		SELECT l.post_id, COUNT(*)
-		FROM likes l
-		JOIN posts p ON p.id = l.post_id
-		WHERE p.parent_post_id IS NULL
-		  AND p.created_at > ?
-		  AND l.user_id != p.author_id
-		GROUP BY l.post_id
-	`); err != nil {
-		return fmt.Errorf("trending: likes: %w", err)
-	}
-	if err := accumulate(`
-		SELECT r.post_id, COUNT(*)
-		FROM reposts r
-		JOIN posts p ON p.id = r.post_id
-		WHERE p.parent_post_id IS NULL
-		  AND p.created_at > ?
-		  AND r.user_id != p.author_id
-		GROUP BY r.post_id
-	`); err != nil {
-		return fmt.Errorf("trending: reposts: %w", err)
-	}
-
-	// Score each candidate using its real (non-self) engagement.
-	type scored struct {
-		id    int64
-		score float64
-	}
-	var ranked []scored
-	now := time.Now().UTC()
-	for _, c := range candidates {
-		eng := engagement[c.id]
-		if eng == 0 {
-			continue
-		}
-		ageHours := now.Sub(c.createdAt).Hours()
-		if ageHours < 0 {
-			ageHours = 0
-		}
-		score := float64(eng) / math.Pow(ageHours+2, trendingDecayExponent)
-		ranked = append(ranked, scored{id: c.id, score: score})
-	}
-
-	sort.Slice(ranked, func(i, j int) bool {
-		return ranked[i].score > ranked[j].score
-	})
-	if len(ranked) > trendingTopN {
-		ranked = ranked[:trendingTopN]
-	}
-
-	tx, err := app.DB.Begin()
-	if err != nil {
-		return fmt.Errorf("trending: begin tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.Exec(`DELETE FROM trending_posts`); err != nil {
-		return fmt.Errorf("trending: delete: %w", err)
-	}
-	stmt, err := tx.Prepare(`INSERT INTO trending_posts (rank, post_id, score) VALUES (?, ?, ?)`)
-	if err != nil {
-		return fmt.Errorf("trending: prepare insert: %w", err)
-	}
-	defer stmt.Close()
-	for i, c := range ranked {
-		if _, err := stmt.Exec(i+1, c.id, c.score); err != nil {
-			return fmt.Errorf("trending: insert rank %d: %w", i+1, err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("trending: commit: %w", err)
+		return fmt.Errorf("timescore: create index: %w", err)
 	}
 	return nil
 }
 
-// GetTrendingPosts returns posts from the trending_posts materialized table,
-// ordered by precomputed rank. Pagination uses afterRank as a cursor: pass 0
-// for the first page, then the rank of the last post returned for subsequent
-// pages. Returns a parallel slice of ranks so callers can pick the right
-// cursor value after their own slicing — important when the rank space has
-// gaps (deletions cascade into trending_posts between rebuilds).
+// --- Event-driven score updates ---
+
+// refreshTimescore recomputes the timescore for a single post from scratch.
+// It queries the non-self engagement (likes + reposts + replies) and writes
+// the result. Called within a transaction from engagement toggle paths.
+func (app *App) refreshTimescore(tx *sql.Tx, postID int64) error {
+	var rootAuthorID int64
+	var rootCreatedAt time.Time
+	err := tx.QueryRow(`
+		SELECT author_id, created_at FROM posts WHERE id = ?
+	`, postID).Scan(&rootAuthorID, &rootCreatedAt)
+	if err != nil {
+		return fmt.Errorf("timescore: lookup post %d: %w", postID, err)
+	}
+
+	// Count non-self engagement across all three signals.
+	var engagement int64
+
+	var likeCnt int64
+	if err := tx.QueryRow(`
+		SELECT COUNT(*) FROM likes WHERE post_id = ? AND user_id != ?
+	`, postID, rootAuthorID).Scan(&likeCnt); err != nil {
+		return fmt.Errorf("timescore: count likes: %w", err)
+	}
+	engagement += likeCnt
+
+	var repostCnt int64
+	if err := tx.QueryRow(`
+		SELECT COUNT(*) FROM reposts WHERE post_id = ? AND user_id != ?
+	`, postID, rootAuthorID).Scan(&repostCnt); err != nil {
+		return fmt.Errorf("timescore: count reposts: %w", err)
+	}
+	engagement += repostCnt
+
+	var replyCnt int64
+	if err := tx.QueryRow(`
+		SELECT COUNT(*) FROM posts WHERE parent_post_id = ? AND author_id != ?
+	`, postID, rootAuthorID).Scan(&replyCnt); err != nil {
+		return fmt.Errorf("timescore: count replies: %w", err)
+	}
+	engagement += replyCnt
+
+	score, ok := computeTimescore(rootCreatedAt, engagement)
+	if !ok {
+		if _, err := tx.Exec(`UPDATE posts SET timescore = NULL WHERE id = ?`, postID); err != nil {
+			return fmt.Errorf("timescore: clear score: %w", err)
+		}
+		return nil
+	}
+	if _, err := tx.Exec(`UPDATE posts SET timescore = ? WHERE id = ?`, score, postID); err != nil {
+		return fmt.Errorf("timescore: update score: %w", err)
+	}
+	return nil
+}
+
+// RefreshTimescoreForPost is the non-transactional wrapper for refreshing a
+// single post's timescore.
+func (app *App) RefreshTimescoreForPost(postID int64) error {
+	tx, err := app.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := app.refreshTimescore(tx, postID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateTimescoreOnLike should be called after a like is toggled.
+func (app *App) UpdateTimescoreOnLike(postID int64) {
+	if err := app.RefreshTimescoreForPost(postID); err != nil {
+		log.Printf("timescore: update on like for post %d: %v", postID, err)
+	}
+}
+
+// UpdateTimescoreOnRepost should be called after a repost is toggled.
+func (app *App) UpdateTimescoreOnRepost(postID int64) {
+	if err := app.RefreshTimescoreForPost(postID); err != nil {
+		log.Printf("timescore: update on repost for post %d: %v", postID, err)
+	}
+}
+
+// UpdateTimescoreOnReply should be called after a reply is created.
+func (app *App) UpdateTimescoreOnReply(parentPostID int64) {
+	if err := app.RefreshTimescoreForPost(parentPostID); err != nil {
+		log.Printf("timescore: update on reply for post %d: %v", parentPostID, err)
+	}
+}
+
+// --- Trending query ---
+
+// GetTrendingPosts returns top-level posts ordered by timescore descending.
+// Uses OFFSET-based pagination via afterRank for compatibility with the
+// existing handler interface (afterRank == 0 → first page).
 func (app *App) GetTrendingPosts(limit int, afterRank int64) ([]*Post, []int64, error) {
-	rows, err := app.DB.Query(`
-		SELECT t.rank,
-		       p.id, p.author_id, p.content, p.content_html, p.parent_post_id, p.parent_post_revision_id,
-		       p.quote_of_id, p.quote_of_revision_id,
-		       p.created_at, p.edited_at, p.like_count, p.repost_count, p.comment_count,
-		       p.current_revision_id, p.revision_count
-		FROM trending_posts t
-		JOIN posts p ON p.id = t.post_id
-		WHERE t.rank > ?
-		ORDER BY t.rank
-		LIMIT ?
-	`, afterRank, limit)
+	var rows *sql.Rows
+	var err error
+
+	if afterRank == 0 {
+		rows, err = app.DB.Query(`
+			SELECT p.id, p.author_id, p.content, p.content_html, p.parent_post_id,
+			       p.parent_post_revision_id, p.quote_of_id, p.quote_of_revision_id,
+			       p.created_at, p.edited_at, p.like_count, p.repost_count, p.comment_count,
+			       p.current_revision_id, p.revision_count
+			FROM posts p
+			WHERE p.timescore IS NOT NULL AND p.parent_post_id IS NULL
+			ORDER BY p.timescore DESC
+			LIMIT ?
+		`, limit)
+	} else {
+		rows, err = app.DB.Query(`
+			SELECT p.id, p.author_id, p.content, p.content_html, p.parent_post_id,
+			       p.parent_post_revision_id, p.quote_of_id, p.quote_of_revision_id,
+			       p.created_at, p.edited_at, p.like_count, p.repost_count, p.comment_count,
+			       p.current_revision_id, p.revision_count
+			FROM posts p
+			WHERE p.timescore IS NOT NULL AND p.parent_post_id IS NULL
+			ORDER BY p.timescore DESC
+			LIMIT ? OFFSET ?
+		`, limit, afterRank)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -229,16 +250,15 @@ func (app *App) GetTrendingPosts(limit int, afterRank int64) ([]*Post, []int64, 
 
 	var posts []*Post
 	var ranks []int64
+	rank := afterRank
 	for rows.Next() {
 		p := &Post{}
-		var rank int64
 		var parentPostID sql.NullInt64
 		var parentPostRevisionID sql.NullInt64
 		var quoteOfID sql.NullInt64
 		var quoteOfRevisionID sql.NullInt64
 		var editedAt sql.NullTime
 		if err := rows.Scan(
-			&rank,
 			&p.ID, &p.AuthorID, &p.Content, &p.ContentHTML, &parentPostID, &parentPostRevisionID,
 			&quoteOfID, &quoteOfRevisionID,
 			&p.CreatedAt, &editedAt, &p.LikeCount, &p.RepostCount, &p.ReplyCount,
@@ -264,6 +284,7 @@ func (app *App) GetTrendingPosts(limit int, afterRank int64) ([]*Post, []int64, 
 		p.RevisionID = p.CurrentRevisionID
 		p.RevisionNumber = p.RevisionCount
 		p.RevisionCreatedAt = p.CreatedAt
+		rank++
 		posts = append(posts, p)
 		ranks = append(ranks, rank)
 	}
@@ -271,4 +292,72 @@ func (app *App) GetTrendingPosts(limit int, afterRank int64) ([]*Post, []int64, 
 		return nil, nil, err
 	}
 	return posts, ranks, nil
+}
+
+// --- Maintenance / backfill ---
+
+// RebuildTrending does a full backfill of all timescores from scratch.
+// Used for initial migration and as a consistency safety net. Unlike the
+// original algorithm, this is NOT on the hot path — normal operation is
+// event-driven via the UpdateTimescoreOn* methods.
+func (app *App) RebuildTrending() error {
+	type candidate struct {
+		id int64
+	}
+	rows, err := app.DB.Query(`
+		SELECT id FROM posts WHERE parent_post_id IS NULL
+	`)
+	if err != nil {
+		return fmt.Errorf("timescore rebuild: query posts: %w", err)
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id); err != nil {
+			rows.Close()
+			return fmt.Errorf("timescore rebuild: scan: %w", err)
+		}
+		candidates = append(candidates, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("timescore rebuild: iterate: %w", err)
+	}
+
+	tx, err := app.DB.Begin()
+	if err != nil {
+		return fmt.Errorf("timescore rebuild: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, c := range candidates {
+		if err := app.refreshTimescore(tx, c.id); err != nil {
+			return fmt.Errorf("timescore rebuild: post %d: %w", c.id, err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+// startTrendingRebuilder ensures the timescore column exists, does an initial
+// full backfill, and starts a light maintenance goroutine.
+func (app *App) startTrendingRebuilder() {
+	if err := app.EnsureTimescoreColumn(); err != nil {
+		log.Printf("timescore: schema migration failed: %v", err)
+		return
+	}
+
+	if err := app.RebuildTrending(); err != nil {
+		log.Printf("timescore: initial rebuild failed: %v", err)
+	}
+
+	go func() {
+		ticker := time.NewTicker(timescoreMaintenanceInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := app.RebuildTrending(); err != nil {
+				log.Printf("timescore: maintenance rebuild failed: %v", err)
+			}
+		}
+	}()
 }
